@@ -282,7 +282,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         // В классическом профиле модель выбирает панель (пусто — модель из настроек плагина).
         // В живом режиме llm_model — это модель OpenAI для разговора, плагину её не передаём.
         let model = if p.is_classic() { p.llm_model.as_str() } else { "" };
-        return ask_plugin(host, explicit, model, instructions, history, text, tools, &defs).await;
+        return ask_plugin(host, explicit, model, instructions, history, text, tools, &defs, on_delta.as_ref()).await;
     }
     let id = if !explicit.is_empty() {
         let id = if explicit == "live" { "openai" } else { explicit };
@@ -529,7 +529,8 @@ async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str, tools: Option<&Tools>, defs: &[Value]) -> Result<AskReply, String> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str, tools: Option<&Tools>, defs: &[Value], on_delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>) -> Result<AskReply, String> {
     let mut messages = Vec::with_capacity(history.len() + 2);
     messages.push(json!({"role":"system","content":instructions}));
     for turn in history {
@@ -545,8 +546,17 @@ pub(crate) async fn ask_plugin(host: &Host, id: &str, model: &str, instructions:
         if !model.is_empty() {
             payload["model"] = json!(model);
         }
-        let response = host.plugin_chat(id, payload).await?;
+        let (response, streamed) = host.plugin_chat_stream(id, payload, on_delta).await?;
         let answer = response.as_str().or_else(|| response["text"].as_str()).unwrap_or_default().trim();
+        // Дельты уже могли прозвучать: расхождение с финалом не откатываем,
+        // история пишется финальным текстом, в лог — предупреждение.
+        let streamed = streamed.filter(|text| !text.trim().is_empty());
+        if let Some(streamed) = &streamed
+            && streamed.trim() != answer
+            && !answer.starts_with(streamed.trim())
+        {
+            log::warn!("Плагин {id}: сумма дельт llm_stream не совпала с финальным ответом");
+        }
         let Some(calls) = response.get("tool_calls").and_then(Value::as_array).filter(|calls| !calls.is_empty()) else {
             if answer.is_empty() || answer.len() > 32 * 1024 {
                 return Err("Текстовый плагин вернул пустой или слишком длинный ответ".into());
@@ -559,6 +569,11 @@ pub(crate) async fn ask_plugin(host: &Host, id: &str, model: &str, instructions:
         let Some(tools) = tools else {
             return Err("Инструменты отключены".into());
         };
+        if streamed.is_some() && !answer.is_empty()
+            && let Some(tx) = on_delta
+        {
+            let _ = tx.send("\n".to_string());
+        }
         if calls.len() > 16 { return Err("Плагин вернул слишком много вызовов инструментов".into()); }
         let mut parsed = Vec::with_capacity(calls.len());
         let mut ids = std::collections::HashSet::new();

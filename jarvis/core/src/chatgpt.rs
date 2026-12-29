@@ -97,7 +97,7 @@ impl Brain {
         let current = turn.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let error = "Нет ответа от выбранного помощника. Проверьте подключение.";
         let query = crate::llm::ask_plugin(host, id, "", "Ответь кратко для озвучивания.",
-            &[], task, None, &[]);
+            &[], task, None, &[], None);
         let answer = match tokio::time::timeout(Duration::from_secs(35), query).await {
             Ok(Ok(reply)) => reply.text,
             // Технические ошибки могут содержать настройки или токены плагина.

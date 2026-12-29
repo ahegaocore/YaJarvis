@@ -671,6 +671,11 @@ impl Manifest {
             && self.provides(jarvis_plugin_sdk::streaming_stt::CAPABILITY)
     }
 
+    fn supports_streaming_llm(&self) -> bool {
+        self.kind == "rust" && self.api == 2 && self.provides("llm")
+            && self.provides(jarvis_plugin_sdk::streaming_llm::CAPABILITY)
+    }
+
     pub fn provides(&self, cap: &str) -> bool {
         self.provides.iter().any(|c| c == cap)
     }
@@ -741,6 +746,11 @@ impl Manifest {
             && !self.supports_streaming_stt()
         {
             return Err("Для stt_stream нужен Rust-плагин с API 2 и поддержкой stt".into());
+        }
+        if self.provides(jarvis_plugin_sdk::streaming_llm::CAPABILITY)
+            && !self.supports_streaming_llm()
+        {
+            return Err("Для llm_stream нужен Rust-плагин с API 2 и поддержкой llm".into());
         }
         if self.provides("realtime")
             && (self.kind != "rust" || self.api != 2 || crate::plugin_voice::RESERVED.contains(&self.id.as_str()))
@@ -1217,6 +1227,26 @@ pub struct Inner {
     pub state: BTreeMap<String, PluginState>,
 }
 
+/// Приёмник дельт одного потокового `llm.chat` и накопленный текст для сверки с финалом.
+struct LlmStreamSink {
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    text: Arc<Mutex<String>>,
+}
+
+/// Снимает стрим из реестра при завершении/отмене `plugin_chat_stream`.
+struct LlmStreamGuard<'a> {
+    registry: &'a Mutex<BTreeMap<(String, String), LlmStreamSink>>,
+    key: (String, String),
+}
+
+impl Drop for LlmStreamGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = self.registry.lock() {
+            registry.remove(&self.key);
+        }
+    }
+}
+
 pub struct Host {
     pub data_dir: PathBuf,
     pub hooks: Hooks,
@@ -1231,6 +1261,8 @@ pub struct Host {
     builtins: Mutex<BTreeMap<String, Arc<builtin::Builtin>>>,
     tts_clients: Mutex<BTreeMap<String, (Value, reqwest::Client)>>,
     tts_stream_plugins: Mutex<std::collections::BTreeSet<String>>,
+    /// Активные потоковые ответы LLM: (плагин, stream id) → приёмник дельт.
+    llm_streams: Mutex<BTreeMap<(String, String), LlmStreamSink>>,
     yandex_accounts: Mutex<Option<Value>>,
     /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
     pub(crate) vpn_changed: tokio::sync::Notify,
@@ -1313,6 +1345,7 @@ impl Host {
             builtins: Mutex::default(),
             tts_clients: Mutex::default(),
             tts_stream_plugins: Mutex::default(),
+            llm_streams: Mutex::default(),
             yandex_accounts: Mutex::default(),
             vpn_changed: tokio::sync::Notify::new(),
         });
@@ -1993,12 +2026,49 @@ impl Host {
     }
 
     pub async fn plugin_chat(&self, id: &str, request: Value) -> Result<Value, String> {
-        let runtime = {
+        self.plugin_chat_stream(id, request, None).await.map(|(value, _)| value)
+    }
+
+    /// `llm.chat` с необязательным каналом дельт (`llm_stream`, см.
+    /// docs/CLASSIC-STREAMING-LLM.md). Дельты принимает только Rust-плагин
+    /// api 2 с `provides: ["llm", "llm_stream"]`; остальным запрос уходит
+    /// без поля `stream`, как раньше. Возвращает финальный ответ и, если
+    /// стрим предлагался, накопленный текст дельт для сверки с финалом.
+    pub async fn plugin_chat_stream(
+        &self,
+        id: &str,
+        mut request: Value,
+        on_delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<(Value, Option<String>), String> {
+        let (runtime, streaming) = {
             let installed = self.inner.lock().unwrap();
-            installed.plugins.get(id).and_then(|plugin| plugin.rt.as_ref())
-                .filter(|runtime| runtime.supports_chat()).cloned()
-                .ok_or_else(|| format!("Включите текстовый плагин «{id}» в «Подключениях»"))?
+            let plugin = installed.plugins.get(id)
+                .filter(|plugin| plugin.rt.as_ref().is_some_and(|runtime| runtime.supports_chat()))
+                .ok_or_else(|| format!("Включите текстовый плагин «{id}» в «Подключениях»"))?;
+            (plugin.rt.clone().unwrap(), plugin.manifest.supports_streaming_llm())
         };
+        // Стрим предлагаем только процессному плагину: обратные вызовы
+        // `llm.delta` умеет только двусторонний RPC api 2.
+        let mut guard = None;
+        let mut streamed: Option<Arc<Mutex<String>>> = None;
+        if streaming && matches!(runtime, Runtime::Process(_))
+            && let Some(tx) = on_delta
+        {
+            static NEXT_STREAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let stream_id = format!("llm-{}", NEXT_STREAM.fetch_add(1, Ordering::Relaxed));
+            let text = Arc::new(Mutex::new(String::new()));
+            let key = (id.to_owned(), stream_id.clone());
+            self.llm_streams.lock().unwrap().insert(
+                key.clone(),
+                LlmStreamSink { tx: tx.clone(), text: text.clone() },
+            );
+            guard = Some(LlmStreamGuard { registry: &self.llm_streams, key });
+            streamed = Some(text);
+            request["stream"] = json!({
+                "version": jarvis_plugin_sdk::streaming_llm::VERSION,
+                "id": stream_id,
+            });
+        }
         let result = match runtime {
             Runtime::Process(plugin) => plugin.request("llm.chat", request, Duration::from_secs(30)).await,
             #[cfg(feature = "lua")]
@@ -2007,7 +2077,40 @@ impl Host {
             Runtime::Native(plugin) => plugin.request("llm.chat", request, Duration::from_secs(30)).await,
             _ => return Err("Плагин не поддерживает текстовые запросы".into()),
         };
-        result.map_err(|error| clip(&error, 300))
+        drop(guard);
+        let streamed = streamed.map(|text| text.lock().unwrap().clone());
+        result.map(|value| (value, streamed)).map_err(|error| clip(&error, 300))
+    }
+
+    /// Обратный вызов `llm.delta` от плагина с `llm_stream`: кусок текста
+    /// активного стрима уходит в тот же канал дельт, что у встроенных
+    /// провайдеров. Чужая пара (плагин, id), закрытый стрим и превышение
+    /// лимитов — ошибка; при превышении стрим закрывается.
+    pub(crate) fn llm_delta(&self, plugin_id: &str, params: &Value) -> Result<Value, String> {
+        use jarvis_plugin_sdk::streaming_llm::{MAX_DELTA_BYTES, MAX_STREAM_BYTES};
+        let stream = params["stream"].as_str().filter(|s| !s.is_empty())
+            .ok_or("llm.delta: нужен stream id")?;
+        let text = params["text"].as_str().ok_or("llm.delta: нужен text")?;
+        if text.is_empty() {
+            return Ok(Value::Null);
+        }
+        if text.len() > MAX_DELTA_BYTES {
+            return Err("llm.delta: кусок больше 4 КиБ".into());
+        }
+        let key = (plugin_id.to_owned(), stream.to_owned());
+        let mut registry = self.llm_streams.lock().unwrap();
+        let sink = registry.get(&key).ok_or("llm.delta: стрим закрыт или неизвестен")?;
+        {
+            let mut accumulated = sink.text.lock().unwrap();
+            if accumulated.len() + text.len() > MAX_STREAM_BYTES {
+                drop(accumulated);
+                registry.remove(&key);
+                return Err("llm.delta: стрим больше 32 КиБ, закрыт".into());
+            }
+            accumulated.push_str(text);
+        }
+        let _ = sink.tx.send(text.to_owned());
+        Ok(Value::Null)
     }
 
     pub(crate) fn supports_streaming_stt(&self, id: &str) -> bool {

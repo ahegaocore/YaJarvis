@@ -4,6 +4,8 @@ pub use serde_json::{Map, Value, json};
 pub mod process;
 #[cfg(feature = "process")]
 pub mod streaming_stt;
+#[cfg(feature = "process")]
+pub mod streaming_llm;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 pub type Response<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;

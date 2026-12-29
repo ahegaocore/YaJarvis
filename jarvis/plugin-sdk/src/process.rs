@@ -144,6 +144,14 @@ impl HostLink {
             .await.map(|_| ())
     }
 
+    /// Кусок потокового ответа LLM (`provides: ["llm", "llm_stream"]`): шлётся во время
+    /// обработки `llm.chat`, в запросе которого пришёл `stream: {version, id}`.
+    /// Ошибку (стрим закрыт/лимит) плагин может игнорировать и просто вернуть финал.
+    pub async fn llm_delta(&self, stream_id: &str, text: &str) -> Result<(), String> {
+        self.call(crate::streaming_llm::DELTA, json!({"stream": stream_id, "text": text}), std::time::Duration::from_secs(5))
+            .await.map(|_| ())
+    }
+
     /// Событие Realtime-разговора (`provides: ["realtime"]`).
     pub async fn realtime_event(&self, id: &str, kind: &str, value: Value, last: bool) -> Result<(), String> {
         self.call("realtime.event", json!({"id": id, "kind": kind, "value": value, "final": last}), std::time::Duration::from_secs(5))

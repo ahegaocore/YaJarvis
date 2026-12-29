@@ -364,6 +364,7 @@ impl Host {
                 (self.hooks.listen)(&m.id).map(Value::Bool)
             }
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
+            "llm.delta" if m.supports_streaming_llm() => self.llm_delta(&m.id, &params),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
                 Ok(Value::Null)
@@ -599,5 +600,72 @@ mod tests {
         assert_eq!(route["user"], "u");
         assert_eq!(route["pass"], "p");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn llm_delta_routes_only_to_the_owning_plugin_stream() {
+        let dir = std::env::temp_dir().join(format!("jarvis-llm-delta-{}", crate::settings::rand_hex(6)));
+        let host = Host::new(dir.clone(), super::super::Hooks::default());
+        let manifest = Manifest {
+            id: "llm-ok".into(), kind: "rust".into(), api: 2,
+            provides: vec!["llm".into(), "llm_stream".into()], ..Default::default()
+        };
+        // Без активного стрима и без capability метод недоступен.
+        assert!(host.plugin_rpc(&manifest, "llm.delta",
+            json!({"stream":"llm-1","text":"привет"})).await.is_err());
+        let no_cap = Manifest { provides: vec!["llm".into()], ..manifest.clone() };
+        assert!(host.plugin_rpc(&no_cap, "llm.delta",
+            json!({"stream":"llm-1","text":"привет"})).await.is_err());
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let text = Arc::new(Mutex::new(String::new()));
+        host.llm_streams.lock().unwrap().insert(
+            ("llm-ok".into(), "llm-1".into()),
+            super::super::LlmStreamSink { tx, text: text.clone() },
+        );
+        // Чужая пара (плагин, id) не проходит.
+        let other = Manifest { id: "llm-other".into(), ..manifest.clone() };
+        assert!(host.plugin_rpc(&other, "llm.delta",
+            json!({"stream":"llm-1","text":"чужое"})).await.is_err());
+        assert_eq!(host.plugin_rpc(&manifest, "llm.delta",
+            json!({"stream":"llm-1","text":"Первое. "})).await.unwrap(), Value::Null);
+        assert_eq!(host.plugin_rpc(&manifest, "llm.delta",
+            json!({"stream":"llm-1","text":""})).await.unwrap(), Value::Null);
+        assert_eq!(rx.recv().await.as_deref(), Some("Первое. "));
+        assert_eq!(*text.lock().unwrap(), "Первое. ");
+        // Кусок больше лимита отклоняется, стрим остаётся жив.
+        assert!(host.plugin_rpc(&manifest, "llm.delta",
+            json!({"stream":"llm-1","text":"я".repeat(3000)})).await.is_err());
+        // Превышение суммарного лимита закрывает стрим.
+        let chunk = "я".repeat(2000); // 4000 байт, в пределах куска
+        let mut closed = false;
+        for _ in 0..16 {
+            if host.plugin_rpc(&manifest, "llm.delta",
+                json!({"stream":"llm-1","text":chunk})).await.is_err() {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed);
+        assert!(host.llm_streams.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn llm_stream_manifest_validation() {
+        let base = Manifest {
+            id: "llm-ok".into(), name: "LLM".into(), kind: "rust".into(), api: 2,
+            arch: super::super::arch().into(), main: "plugin".into(), category: "assistant".into(),
+            provides: vec!["llm".into(), "llm_stream".into()], ..Default::default()
+        };
+        if cfg!(target_os = "linux") {
+            assert!(base.validate().is_ok(), "{:?}", base.validate());
+        }
+        let lua = Manifest { kind: "lua".into(), main: "main.lua".into(), ..base.clone() };
+        assert!(lua.validate().unwrap_err().contains("llm_stream"));
+        let no_llm = Manifest { provides: vec!["llm_stream".into()], ..base.clone() };
+        assert!(no_llm.validate().unwrap_err().contains("llm_stream"));
+        let api1 = Manifest { api: 1, ..base };
+        assert!(api1.validate().unwrap_err().contains("llm_stream"));
     }
 }
