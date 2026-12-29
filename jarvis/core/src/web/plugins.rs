@@ -367,6 +367,7 @@ pub async fn remove(State(app): State<App>, Path(id): Path<String>) -> Response 
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     match app.plugins.uninstall(&id).await {
         Ok(()) => {
+            app.engine.forget_plugin_wake_replies(&id);
             app.engine.cancel_plugin_dialog(&id);
             if id == "training" { app.engine.set_background_training(None); }
             if id == "vpn" { app.proxy.refresh(&app.plugins).await; }

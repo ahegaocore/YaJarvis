@@ -2599,6 +2599,13 @@ impl Host {
                 if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
             }).map_err(|error| error.to_string())?;
         }
+        // Недокачанный архив этого плагина: стартовая уборка убрала бы его только после перезагрузки.
+        match std::fs::remove_file(self.dir().join(format!("{id}.dl.zip"))) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.to_string());
+            }
+            _ => {}
+        }
         self.forget_data(id).map_err(|error| error.to_string())?;
         let mut g = self.inner.lock().unwrap();
         g.plugins.remove(id);
