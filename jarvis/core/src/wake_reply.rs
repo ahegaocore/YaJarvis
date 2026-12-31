@@ -197,6 +197,9 @@ fn sweep_reply_cache(
     directory: &Path,
     keep: &std::collections::HashSet<std::ffi::OsString>,
 ) -> usize {
+    if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(directory) else {
         return 0;
     };
@@ -214,7 +217,7 @@ fn sweep_reply_cache(
         if keep.contains(std::ffi::OsStr::new(base)) {
             continue;
         }
-        if fs::remove_file(entry.path()).is_ok() {
+        if entry.file_type().is_ok_and(|t| t.is_file()) && fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
@@ -432,16 +435,20 @@ impl Engine {
         Ok(removed)
     }
 
-    /// Плагин удалён: синтезированные фразы быстрого отклика его голоса больше некому произнести,
-    /// а сами они лежат вне папки плагина (`wake-replies/`) и раньше оставались мусором.
-    /// Заодно убираем отклики голосов, которых уже нет: профиль могли переключить до удаления,
-    /// и тогда владельца фраз по хэшу в имени файла уже не узнать.
-    pub(crate) fn forget_plugin_wake_replies(&self, plugin_id: &str) -> usize {
+    /// Плагин удалён: синтезированные фразы быстрого отклика чистим только если это был голосовой/TTS-плагин
+    /// или он использовался профилем/текущей генерацией — иначе удаление плагина вроде «Погоды» могло бы
+    /// снести оплаченные фразы других голосов.
+    pub(crate) fn forget_plugin_wake_replies(&self, plugin_id: &str, plugin_was_voice: bool) -> usize {
         let prefix = format!("{plugin_id}|");
-        if self.wake_replies.state.lock().unwrap().identity.starts_with(&prefix) {
+        let active_match = self.wake_replies.state.lock().unwrap().identity.starts_with(&prefix);
+        if active_match {
             self.cancel_wake_reply_generation();
         }
         let settings = self.store.get();
+        let used_by_profile = settings.profiles.iter().any(|p| identity(p).0 == plugin_id);
+        if !plugin_was_voice && !used_by_profile && !active_match {
+            return 0;
+        }
         let installed: std::collections::HashSet<String> =
             self.host.inner.lock().unwrap().plugins.keys().cloned().collect();
         let keep = reply_cache_keep(&settings.profiles, |engine| {
@@ -953,5 +960,26 @@ mod tests {
         assert!(dir.join("notes.txt").exists());
         assert_eq!(sweep_reply_cache(&dir, &keep), 0, "повторная уборка ничего не находит");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reply_cache_sweep_skips_symlinked_dir_and_files() {
+        let dir = std::env::temp_dir().join(format!("wake-reply-link-{}", crate::settings::rand_hex(8)));
+        let outside = std::env::temp_dir().join(format!("wake-reply-out-{}", crate::settings::rand_hex(8)));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let fname = format!("{}.pcm", "c".repeat(64));
+        fs::write(outside.join(&fname), b"keep").unwrap();
+        let link_dir = dir.join("sym-dir");
+        std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+        let keep = std::collections::HashSet::new();
+        assert_eq!(sweep_reply_cache(&link_dir, &keep), 0);
+        assert!(outside.join(&fname).exists());
+        std::os::unix::fs::symlink(outside.join(&fname), dir.join(&fname)).unwrap();
+        assert_eq!(sweep_reply_cache(&dir, &keep), 0);
+        assert!(outside.join(&fname).exists());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
