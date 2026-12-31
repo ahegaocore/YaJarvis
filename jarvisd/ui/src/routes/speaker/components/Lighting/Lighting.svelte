@@ -88,6 +88,8 @@
   let eyeStyle = $state(eyeStyles.some(([id]) => id === led.eye_style) ? led.eye_style : "small");
   let moodsOn = $state(led.moods !== false);
   let autoBrightness = $state(led.auto_brightness !== false);
+  let calibration = $state(led.brightness_calibration || {});
+  let calibrating = $state("");
   let aliceAnimations = $state(led.alice_animations !== false);
   let withAlice = $derived(!S.settings.standalone_no_alice);
   let lamp = $state(null);
@@ -191,6 +193,50 @@
     if (value) void changePlan({ [key]: value });
   }
 
+  const rawText = (value) => value == null ? "не задана" : Number(value).toLocaleString("ru-RU", { maximumFractionDigits: 2 });
+
+  /** Замер точки калибровки: медиана показаний датчика за 5 секунд. */
+  async function captureCalibration(kind) {
+    if (saving || calibrating) return;
+    calibrating = kind;
+    try {
+      const samples = [];
+      for (let i = 0; i < 10; i++) {
+        const state = await api("GET", "/api/leds/lamp", undefined, { signal });
+        if (state?.ambient?.lux != null) samples.push(state.ambient.lux);
+        ambient = state?.ambient;
+        if (i < 9) await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      if (samples.length < 5) throw new Error("Датчик не дал показаний, попробуйте ещё раз");
+      samples.sort((a, b) => a - b);
+      const median = samples[Math.floor(samples.length / 2)];
+      const next = { ...calibration, [kind]: median };
+      await api("PUT", "/api/settings", { led: { brightness_calibration: next } }, { signal });
+      calibration = next;
+      await reload();
+      toast(kind === "dark" ? "Тёмная точка сохранена: это 1%" : "Светлая точка сохранена: это 100%");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      calibrating = "";
+    }
+  }
+
+  async function resetCalibration() {
+    if (saving || calibrating) return;
+    calibrating = "reset";
+    try {
+      await api("PUT", "/api/settings", { led: { brightness_calibration: null } }, { signal });
+      calibration = {};
+      await reload();
+      toast("Калибровка сброшена, действует стандартная шкала");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      calibrating = "";
+    }
+  }
+
   async function preview(mode) {
     if (saving) return;
     saving = "preview";
@@ -210,7 +256,22 @@
       <label for="led-auto-brightness">Автояркость</label>
       <SettingSelect id="led-auto-brightness" label="Автояркость" value={autoBrightness} disabled={!!saving}
         onchange={(next) => toggle(next, "auto_brightness", (v) => autoBrightness = v)} />
-      <small>{#if autoBrightness}{ambient ? `${ambient.lux.toLocaleString("ru-RU", {maximumFractionDigits: 1})} лк · ${ambient.percent < 1 ? "минимальная яркость" : "яркость " + ambient.percent + "%"}` : "Нет показаний датчика"}{". "}{/if}{station2 ? "Подсветка подстраивается под освещение." : "Часы и подсветка подстраиваются под освещение."}</small>
+      <small>{#if ambient}{`Показание датчика: ${rawText(ambient.lux)}`}{#if autoBrightness && ambient.percent != null}{` · яркость ${ambient.percent}%`}{/if}{". "}{:else}Нет показаний датчика. {/if}{station2 ? "Подсветка подстраивается под освещение." : "Часы и подсветка подстраиваются под освещение."}</small>
+    </div>
+    <div class="f">
+      <label for="led-calibration-dark">Калибровка автояркости</label>
+      <span class="ctl">
+        <button id="led-calibration-dark" type="button" class="btn" disabled={!!saving || !!calibrating}
+          onclick={() => captureCalibration("dark")}>{calibrating === "dark" ? "Замеряю…" : "Темнота — 1%"}</button>
+        <button type="button" class="btn" disabled={!!saving || !!calibrating}
+          onclick={() => captureCalibration("bright")}>{calibrating === "bright" ? "Замеряю…" : "Свет — 100%"}</button>
+        {#if calibration.dark != null || calibration.bright != null}
+          <button type="button" class="btn" disabled={!!saving || !!calibrating} onclick={resetCalibration}>Сброс</button>
+        {/if}
+      </span>
+      <small>Тёмная точка: {rawText(calibration.dark)} · светлая точка: {rawText(calibration.bright)}.
+        Замер идёт 5 секунд. Тёмную точку снимайте в самой тёмной обычной обстановке, светлую — при самом ярком обычном освещении комнаты, не фонариком в датчик.
+        Пока заданы не обе точки, действует стандартная шкала.</small>
     </div>
   {/if}
 {/snippet}

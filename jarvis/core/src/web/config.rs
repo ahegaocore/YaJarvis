@@ -282,6 +282,19 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 out[k]["alice_preset"] = json!(preset);
                 updated = true;
             }
+            if let Some(value) = obj.get("brightness_calibration") {
+                let calibration: crate::settings::BrightnessCalibration = if value.is_null() {
+                    Default::default()
+                } else {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| invalid("Калибровка яркости — объект {dark, bright} или null"))?
+                };
+                if !calibration.valid() {
+                    return Err(invalid("Светлая точка калибровки должна быть заметно выше тёмной: включите самое яркое обычное освещение комнаты и повторите замер"));
+                }
+                out[k]["brightness_calibration"] = json!(calibration);
+                updated = true;
+            }
             if let Some(value) = obj.get("music_display") {
                 let value: crate::settings::MusicDisplayStyle = serde_json::from_value(value.clone())
                     .map_err(|_| invalid("Неизвестный режим дисплея"))?;

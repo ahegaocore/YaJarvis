@@ -2672,6 +2672,13 @@ impl St {
 
     fn ambient_dim(&mut self, now: Instant) -> f64 {
         if !self.auto_dim { return 1.0; }
+        if self.ambient.calibrated() {
+            // Пользователь сам задал 1 % и 100 % по своей комнате: платформенные
+            // нижние пороги (Миди, панель Станции 2) калибровку не перекрывают.
+            // Разговор и громкость в темноте всё же остаются видимыми.
+            let k = self.ambient.factor(now);
+            return if self.active() { k.max(ACTIVE_CLOCK_DIM) } else { k };
+        }
         if let Some(panel) = &self.station2 {
             // Датчик видит свет самой панели. Берём замер до первого кадра
             // и сохраняем коэффициент до конца диалога. Яркость профиля
@@ -3083,6 +3090,8 @@ impl Leds {
         let matrix = load_color_matrix();
         let initial = source();
         let catalog = crate::led_pattern::LedCatalog::discover_default();
+        let mut ambient = crate::led_scene::Ambient::discover();
+        ambient.set_calibration(initial.brightness_calibration);
         let now = Instant::now();
         let inner = Arc::new(Inner {
             st: Mutex::new(St {
@@ -3124,7 +3133,7 @@ impl Leds {
                 firmware_music: false,
                 redraw_until: None,
                 mood: None,
-                ambient: crate::led_scene::Ambient::discover(),
+                ambient,
                 auto_dim: initial.auto_brightness,
                 lamp: None,
                 backlight: false,
@@ -3699,6 +3708,15 @@ impl Leds {
         Some((st.ambient.lux()?, (st.dim * 100.).round() as u8))
     }
 
+    /// Свежее сырое показание датчика для панели и мастера калибровки.
+    /// Работает и при выключенной автояркости: калибровать можно заранее.
+    pub fn light_reading(&self) -> Option<f64> {
+        let mut st = self.inner.st.lock().unwrap();
+        if !st.ambient.available() { return None; }
+        st.ambient.factor(Instant::now());
+        st.ambient.lux()
+    }
+
     /// Цвета и яркость из настроек.
     pub fn configure(&self, s: &LedSettings) {
         {
@@ -3715,6 +3733,7 @@ impl Leds {
             st.wave = s.eye_style == "wave";
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
+            st.ambient.set_calibration(s.brightness_calibration);
             let global_display: crate::music::PluginDisplayMode = s.music_display.into();
             if st.midi.playback.style != global_display {
                 st.midi.playback.last_drawn = None;
@@ -4218,6 +4237,7 @@ impl Inner {
             st.wave = s.eye_style == "wave";
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
+            st.ambient.set_calibration(s.brightness_calibration);
         }
         if force && mode == Mode::Off && st.mode == Mode::Off {
             if let Some(panel) = &mut st.station2 { panel.release(); }
